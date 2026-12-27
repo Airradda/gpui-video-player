@@ -13,6 +13,7 @@ use core_video::r#return::kCVReturnSuccess;
 use gpui::{
     Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Window,
 };
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 use yuv::{YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix, yuv_nv12_to_bgra};
 
@@ -110,6 +111,7 @@ impl VideoElement {
     }
 
     /// Paint using GPUI sprite atlas with a BGRA buffer, while evicting the previous frame's texture.
+    #[cfg(not(target_os = "linux"))]
     fn paint_render_image(
         &mut self,
         window: &mut Window,
@@ -139,17 +141,17 @@ impl VideoElement {
                 last_render_image.update(cx, |this, _| this.replace(render_image.clone()));
 
             // Paint the image within the fitted bounds (letterboxed/pillarboxed)
-            window
-                .paint_image(
-                    dest_bounds,
-                    dest_bounds,
-                    gpui::Corners::default(),
-                    0.0,
-                    render_image.clone(),
-                    0,
-                    false,
-                )
-                .ok();
+            if let Err(error) = window.paint_image(
+                dest_bounds,
+                dest_bounds,
+                gpui::Corners::default(),
+                0.0,
+                render_image.clone(),
+                0,
+                false,
+            ) {
+                log::error!("failed to paint fallback video frame: {error}");
+            }
 
             // Drop the previously uploaded image after painting to avoid atlas growth
             if let Some(prev) = prev_image {
@@ -252,7 +254,11 @@ impl VideoElement {
                 );
             }
         }
-        let _ = pixel_buffer.unlock_base_address(0);
+        let status = pixel_buffer.unlock_base_address(0);
+        if status != kCVReturnSuccess {
+            log::error!("failed to unlock video pixel buffer: {status}");
+            return false;
+        }
 
         let dest_bounds = self.fitted_bounds(bounds, frame_width, frame_height);
         window.paint_surface(dest_bounds, pixel_buffer);
@@ -403,7 +409,7 @@ impl Element for VideoElement {
 
     fn paint(
         &mut self,
-        _global_id: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: gpui::Bounds<gpui::Pixels>,
         _request_layout_state: &mut Self::RequestLayoutState,
@@ -411,6 +417,10 @@ impl Element for VideoElement {
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
+        #[cfg(target_os = "linux")]
+        let _ = cx;
+        #[cfg(not(target_os = "linux"))]
+        let _ = global_id;
         // Prefer buffered frames if available. Drain to the latest to avoid lag.
         let buffered = self.video.buffered_len();
         let mut frame_to_render: Option<(Vec<u8>, u32, u32)> = None;
@@ -451,6 +461,16 @@ impl Element for VideoElement {
             }
 
             let rgb_data = self.yuv_to_rgb(&yuv_data, frame_width, frame_height);
+            #[cfg(target_os = "linux")]
+            linux::paint(
+                window,
+                global_id,
+                self.fitted_bounds(bounds, frame_width, frame_height),
+                &rgb_data,
+                frame_width,
+                frame_height,
+            );
+            #[cfg(not(target_os = "linux"))]
             self.paint_render_image(window, cx, bounds, rgb_data, frame_width, frame_height);
         }
     }
@@ -467,4 +487,148 @@ impl IntoElement for VideoElement {
 /// Helper function to create a video element
 pub fn video(video: Video) -> VideoElement {
     VideoElement::new(video)
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use gpui::{Bounds, GlobalElementId, Pixels, SurfaceSource, Window, size};
+    use gpui_ce_wgpu::{WgpuContextHandle, wgpu};
+    use std::sync::Arc;
+
+    struct FrameTexture {
+        device: wgpu::Device,
+        texture: Arc<wgpu::Texture>,
+    }
+
+    fn extent(width: u32, height: u32, limit: u32, bytes: usize) -> Option<wgpu::Extent3d> {
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (width > 0 && height > 0 && width.max(height) <= limit && bytes == len).then_some(
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        )
+    }
+
+    fn upload_frame(
+        prior: Option<FrameTexture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pixels: &[u8],
+        extent: wgpu::Extent3d,
+    ) -> FrameTexture {
+        let frame = prior
+            .filter(|old| &old.device == device && old.texture.size() == extent)
+            .unwrap_or_else(|| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("video frame"),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                FrameTexture {
+                    device: device.clone(),
+                    texture: Arc::new(texture),
+                }
+            });
+        queue.write_texture(
+            frame.texture.as_image_copy(),
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent.width * 4),
+                rows_per_image: None,
+            },
+            extent,
+        );
+
+        frame
+    }
+
+    pub(super) fn paint(
+        window: &mut Window,
+        id: Option<&GlobalElementId>,
+        bounds: Bounds<Pixels>,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) {
+        if window.gpu_device_lost() == Some(true) {
+            return;
+        }
+        let Some(context) = WgpuContextHandle::from_window(window) else {
+            log::warn!("CE window has no WGPU context for video");
+            return;
+        };
+        let Some(extent) = extent(
+            width,
+            height,
+            context.device().limits().max_texture_dimension_2d,
+            pixels.len(),
+        ) else {
+            log::error!("invalid BGRA video frame {width}x{height}");
+            return;
+        };
+
+        let upload = |prior: Option<FrameTexture>, window: &mut Window| {
+            let frame = upload_frame(prior, context.device(), context.queue(), pixels, extent);
+            window.paint_surface(
+                bounds,
+                SurfaceSource::Texture {
+                    texture: frame.texture.clone(),
+                    size: size(width.into(), height.into()),
+                },
+            );
+            ((), frame)
+        };
+        // Only stable element IDs can safely share a texture across frames.
+        if let Some(id) = id {
+            window.with_element_state(id, upload);
+        } else {
+            upload(None, window);
+        }
+    }
+
+    #[test]
+    fn validates_bgra_uploads_before_using_the_device() {
+        assert_eq!(extent(322, 240, 4096, 322 * 240 * 4).unwrap().width, 322);
+        assert!(extent(0, 240, 4096, 0).is_none());
+        assert!(extent(320, 240, 4096, 320 * 240 * 4 - 1).is_none());
+        assert!(extent(320, 240, 256, 320 * 240 * 4).is_none());
+        assert!(extent(u32::MAX, u32::MAX, u32::MAX, 0).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a WGPU adapter, including software Vulkan"]
+    fn uploads_and_reuses_textures_on_ce_device() {
+        let gpu = gpui_ce_wgpu::WgpuContext::new_headless(None).expect("headless CE device");
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let upload = |prior, width| {
+            let pixels = vec![0x80; width as usize * 2 * 4];
+            let size = extent(
+                width,
+                2,
+                gpu.device.limits().max_texture_dimension_2d,
+                pixels.len(),
+            )
+            .unwrap();
+            upload_frame(prior, &gpu.device, &gpu.queue, &pixels, size)
+        };
+        let first = upload(None, 322);
+        let original = first.texture.clone();
+        let next = upload(Some(first), 322);
+        assert!(Arc::ptr_eq(&original, &next.texture));
+        let resized = upload(Some(next), 320);
+        assert!(!Arc::ptr_eq(&original, &resized.texture));
+        assert_eq!(resized.texture.format(), wgpu::TextureFormat::Bgra8Unorm);
+        gpu.queue.submit([]);
+        assert!(gpui::block_on(scope.pop()).is_none());
+    }
 }

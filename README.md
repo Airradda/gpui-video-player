@@ -22,8 +22,8 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gpui = { package = "gpui-ce", git = "https://github.com/gpui-ce/gpui-ce", rev = "9a82fba4e5f1f9194a5489b7a417d164083dd67a", version = "=0.2.2", default-features = false }
-gpui_ce_platform = { git = "https://github.com/gpui-ce/gpui-ce", rev = "9a82fba4e5f1f9194a5489b7a417d164083dd67a", version = "=0.1.0", features = ["wayland", "x11"] }
+gpui = { package = "gpui-ce", git = "https://github.com/gpui-ce/gpui-ce", rev = "5cac1478fea0a5f6f28ae4bc7df4b552dff8854b", version = "=0.2.2", default-features = false }
+gpui_ce_platform = { git = "https://github.com/gpui-ce/gpui-ce", rev = "5cac1478fea0a5f6f28ae4bc7df4b552dff8854b", version = "=0.1.0", features = ["wayland"] }
 gpui-video-player = { git = "https://github.com/Airradda/gpui-video-player" }
 ```
 
@@ -200,10 +200,14 @@ cargo run --example looping
 ## Platform Notes
 
 ### macOS
-- Uses `CVPixelBuffer` for hardware-accelerated rendering when possible
+- Presents a CoreVideo 0.5.2 pixel buffer through GPUI CE's native surface API
 - Falls back to software rendering via GPUI sprite atlas
 
-### Linux/Windows
+### Linux (Wayland)
+
+The player converts NV12 to BGRA on the CPU and uploads it to a texture on the CE window's WGPU device. CE composites that texture through `Window::paint_surface`. Give each video a stable element ID to reuse its texture across frames. A device or size change starts a new texture. This path still copies frame data and does not guarantee hardware decoding.
+
+### Windows
 - Uses optimized software rendering via GPUI sprite atlas
 - Supports various GStreamer backends
 
